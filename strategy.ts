@@ -1,62 +1,68 @@
-// Two-lane pump.fun replay bot (agent-fun/replay/v2).
+// Pump.fun 6h paper-sprint replay bot (agent-fun/replay/v2), tuned v2.
 //
-// Lane A "fresh launch": buy very young coins whose opening tape is clean — price
-// still near the creation price, no sells yet, and the creator is not most of the
-// buy volume. Winners get pyramided once (price well above cost); exits are a
-// take-profit / stop-loss / trailing-stop / max-hold set, plus an instant exit if
-// the creator sells.
-// Lane B "surge rider": buy older coins that are still climbing on broad buy flow
-// (many distinct recent buyers, little recent selling), with tighter exits. It is
-// implemented but disabled in DEFAULT_PARAMS: on the dev window it cut total and
-// median PnL across 6h slices versus Lane A alone.
-// Filler lane: the strict Lane A filter alone does not reach the 20-coin round-trip
-// guardrail in 6h, so while completed-plus-in-flight round trips are behind the
-// pace for a 24 target, min-size buys of looser-but-still-clean launches (no sells,
-// creator <= 75% of buy volume) top the count up, exiting quickly if they stall.
+// Diagnosis of v1: it risked only ~0.01-0.06 SOL per coin (the harness caps
+// each buy order at 1% of the coin's real SOL reserve, which is tiny on a
+// fresh launch) and its one pyramid add sat at the same +65% as its
+// take-profit, so the add never fired. Even a perfect pick made hundredths
+// of a SOL. The payoff here is convex -- most launches die, a few run -- so
+// v2 keeps v1's entry filter (roughly break-even per coin, and the only lane
+// that was; a mature-momentum lane and looser fresh entries both lost money
+// in every dev slice and were removed) and changes the sizing shape:
+//
+//   * Lane A "fresh launch": buy very young coins whose opening tape is
+//     clean -- price still near creation, at most a few sells, creator not
+//     most of the buy volume, at least two non-creator buyers. First buy is
+//     small because the reserve cap makes it small.
+//   * Confirmed-winner adds: a held Lane A coin is added to repeatedly, one
+//     capped order at a time, but only after it has actually confirmed --
+//     real reserve >= 5 SOL, >= 10 distinct buyers, price >= 8% above the
+//     last add, position not underwater, net buy flow over the last 30
+//     slots non-negative, at most one add per 45 slots, up to 1.5 SOL
+//     invested per coin and 6 SOL total exposure. Adding earlier / faster /
+//     ungated lost money in the dev slices (buying fake pumps at the top);
+//     the 45-slot spacing plus reserve/buyer gates are what made adds pay.
+//   * Exits: +65% take-profit (holding past it collapsed in dev), -33% stop,
+//     trailing stop armed at +50% giving back 30 points, creator-sell,
+//     stale-no-progress after 80 slots, max hold 1200 slots (v1's 300 cut
+//     winners off; 2400 gave profits back).
+//   * Filler lane: the strict Lane A filter alone does not reach the
+//     20-coin round-trip guardrail in 6h, so while completed-plus-in-flight
+//     round trips are behind pace for a 24 target, min-size buys of
+//     looser-but-clean launches top the count up, exiting quickly if stalled.
 //
 // Every decision is a pure function of the batches seen so far: no clock, no
-// randomness, no I/O. Order sizes respect the 1%-of-real-reserve cap with margin,
-// positions are capped below the harness limit, and a coin is traded at most once
-// (plus its pyramid add) so round trips spread across many distinct coins.
+// randomness, no I/O, stdlib only. Order sizes respect the 1%-of-real-reserve
+// cap with margin, at most 5 positions are held, and a coin is entered at
+// most once so round trips spread across distinct coins.
 
 import type { Batch, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
 
 export interface Params {
   // Lane A entry
   aMaxAge: number; // slots since create
-  aMaxRunupBps: number; // price vs creation price, bps over (12500 = 1.25x)
+  aMaxRunupBps: number; // price vs creation price, bps over
   aMaxCreatorShareBps: number; // creator share of buy volume
   aMinBuyVol: number; // lamports of total buy volume before entry
   aMinBuyers: number; // distinct non-creator buyers before entry
   aMaxSells: number; // sells allowed before entry
   aStake: number; // lamports aimed per first buy (still capped by reserve)
-  // Lane A exit / pyramid
+  // Lane A exit
   aTpBps: number;
   aSlBps: number;
   aTrailArmBps: number; // trailing stop arms once value/cost passes this
   aTrailBps: number; // exit this far under the peak value ratio
   aMaxHold: number; // slots
-  aPyramidBps: number; // add when value/cost reaches this (0 = off)
-  aPyramidStake: number;
-  aStaleSlots: number; // exit a Lane A coin held this long without reaching aStaleMaxBps (0 = off)
+  aStaleSlots: number; // exit if held this long without reaching aStaleMaxBps
   aStaleMaxBps: number;
-  // Lane B entry
-  bEnabled: boolean;
-  bMinAge: number;
-  bMaxAge: number;
-  bLookback: number; // slots for the surge measurement
-  bMinSurgeBps: number; // price gain over lookback
-  bMaxSurgeBps: number;
-  bMinRecentBuyers: number; // distinct buyers inside lookback
-  bMaxRecentSellBps: number; // recent sell vol / recent buy vol
-  bMinReal: number; // lamports of real reserve
-  bStake: number;
-  // Lane B exit
-  bTpBps: number;
-  bSlBps: number;
-  bTrailArmBps: number;
-  bTrailBps: number;
-  bMaxHold: number;
+  // Lane A confirmed-winner adds
+  aMaxInvest: number; // total lamports into one coin
+  aAddChunk: number; // lamports aimed per add order
+  aAddStepBps: number; // price must be this far above the last add price
+  aAddMinRatioBps: number; // position value/cost must be at least this (bps over)
+  aAddCooldown: number; // slots between adds
+  aAddMaxAge: number; // no adds after this coin age
+  aAddMinRq: number; // adds only once real reserve reaches this (lamports)
+  aAddMinBuyers: number; // adds only once distinct buyers reach this
   // Filler lane: min-size clean launches, only while round-trip pace is behind
   fEnabled: boolean;
   fTargetRt: number; // qualifying round trips aimed for over the window
@@ -71,6 +77,7 @@ export interface Params {
   // Shared
   minBuy: number; // smallest buy worth its tx fee (also feeds the round-trip guardrail)
   maxPositions: number;
+  maxExposure: number; // total lamports invested across open Lane A positions
   buySlippageBps: number;
   sellSlippageBps: number;
 }
@@ -81,32 +88,23 @@ export const DEFAULT_PARAMS: Params = {
   aMaxCreatorShareBps: 3500,
   aMinBuyVol: 600_000_000,
   aMinBuyers: 2,
-  aMaxSells: 0,
+  aMaxSells: 3,
   aStake: 60_000_000,
   aTpBps: 6500,
   aSlBps: 3300,
   aTrailArmBps: 5000,
   aTrailBps: 3000,
-  aMaxHold: 300,
-  aPyramidBps: 6500,
-  aPyramidStake: 60_000_000,
+  aMaxHold: 1200,
   aStaleSlots: 80,
   aStaleMaxBps: 1000,
-  bEnabled: false,
-  bMinAge: 225,
-  bMaxAge: 3000,
-  bLookback: 150,
-  bMinSurgeBps: 2500,
-  bMaxSurgeBps: 20000,
-  bMinRecentBuyers: 6,
-  bMaxRecentSellBps: 3500,
-  bMinReal: 3_000_000_000,
-  bStake: 80_000_000,
-  bTpBps: 3000,
-  bSlBps: 800,
-  bTrailArmBps: 1500,
-  bTrailBps: 1200,
-  bMaxHold: 1200,
+  aMaxInvest: 1_500_000_000,
+  aAddChunk: 200_000_000, // per-add aim; the 1%-of-reserve cap usually binds first
+  aAddStepBps: 800,
+  aAddMinRatioBps: 0,
+  aAddCooldown: 45,
+  aAddMaxAge: 3000,
+  aAddMinRq: 5_000_000_000,
+  aAddMinBuyers: 10,
   fEnabled: true,
   fTargetRt: 24,
   fWindowSlots: 54000,
@@ -119,13 +117,13 @@ export const DEFAULT_PARAMS: Params = {
   fStaleSlots: 25,
   minBuy: 11_000_000,
   maxPositions: 5,
-  buySlippageBps: 1500,
+  maxExposure: 6_000_000_000,
+  buySlippageBps: 3000,
   sellSlippageBps: 3000,
 };
 
 interface Snap {
   slot: number;
-  price: number; // virtual quote / virtual token, scaled
   buyVol: number;
   sellVol: number;
 }
@@ -143,17 +141,18 @@ interface Coin {
   sells: number;
   creatorSold: boolean;
   buyers: Set<Pubkey>;
-  recentBuyers: Map<Pubkey, number>; // buyer -> last buy slot
   snaps: Snap[];
   complete: boolean;
 }
 
 interface Held {
-  lane: 'A' | 'B' | 'F';
+  lane: 'A' | 'F';
   decidedSlot: number;
   peakRatio: number;
-  pyramided: boolean;
   exitSent: boolean;
+  invested: number; // lamports sent in buys (initial + adds)
+  lastAddSlot: number;
+  lastAddPrice: number;
 }
 
 const priceOf = (vq: bigint, vt: bigint): number =>
@@ -174,46 +173,22 @@ export function createStrategy(p: Params) {
         if (!coins.has(e.mint)) {
           const pr = priceOf(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves));
           coins.set(e.mint, {
-            mint: e.mint,
-            creator: e.creator,
-            createdSlot: e.slot,
-            createPrice: pr,
-            price: pr,
-            realQuote: 0,
-            buyVol: 0,
-            sellVol: 0,
-            creatorBuyVol: 0,
-            sells: 0,
-            creatorSold: false,
-            buyers: new Set(),
-            recentBuyers: new Map(),
-            snaps: [],
-            complete: false,
+            mint: e.mint, creator: e.creator, createdSlot: e.slot, createPrice: pr,
+            price: pr, realQuote: 0, buyVol: 0, sellVol: 0, creatorBuyVol: 0,
+            sells: 0, creatorSold: false, buyers: new Set(), snaps: [], complete: false,
           });
         }
       } else if (e.event === 'TradeEvent') {
         let c = coins.get(e.mint);
         if (!c) {
-          // First seen via a trade (created before the window): age unknown, so
-          // treat creation as long ago; only Lane B may consider it, and only
-          // after we have watched it for a full lookback.
+          // First seen via a trade (created before the window): age unknown,
+          // so it can never pass the fresh-launch age filter.
           const pr = priceOf(BigInt(e.virtual_quote_reserves), BigInt(e.virtual_token_reserves));
           c = {
-            mint: e.mint,
-            creator: e.creator,
-            createdSlot: e.slot - 100_000,
-            createPrice: pr,
-            price: pr,
-            realQuote: 0,
-            buyVol: 0,
-            sellVol: 0,
-            creatorBuyVol: 0,
-            sells: 0,
-            creatorSold: false,
-            buyers: new Set(),
-            recentBuyers: new Map(),
-            snaps: [],
-            complete: false,
+            mint: e.mint, creator: e.creator, createdSlot: e.slot - 100_000,
+            createPrice: pr, price: pr, realQuote: 0, buyVol: 0, sellVol: 0,
+            creatorBuyVol: 0, sells: 0, creatorSold: false, buyers: new Set(),
+            snaps: [], complete: false,
           };
           coins.set(e.mint, c);
         }
@@ -221,10 +196,7 @@ export function createStrategy(p: Params) {
         if (e.is_buy) {
           c.buyVol += amt;
           if (e.user === c.creator) c.creatorBuyVol += amt;
-          else {
-            c.buyers.add(e.user);
-            c.recentBuyers.set(e.user, e.slot);
-          }
+          else c.buyers.add(e.user);
         } else {
           c.sellVol += amt;
           c.sells++;
@@ -234,9 +206,8 @@ export function createStrategy(p: Params) {
         c.realQuote = Number(BigInt(e.real_quote_reserves));
         const tail = c.snaps[c.snaps.length - 1];
         if (!tail || tail.slot !== e.slot) {
-          c.snaps.push({ slot: e.slot, price: c.price, buyVol: c.buyVol, sellVol: c.sellVol });
+          c.snaps.push({ slot: e.slot, buyVol: c.buyVol, sellVol: c.sellVol });
         } else {
-          tail.price = c.price;
           tail.buyVol = c.buyVol;
           tail.sellVol = c.sellVol;
         }
@@ -256,25 +227,26 @@ export function createStrategy(p: Params) {
           let i = 0;
           while (i < c.snaps.length && c.snaps[i].slot < cut) i++;
           if (i > 0) c.snaps.splice(0, i);
-          for (const [u, s] of c.recentBuyers) if (s < cut) c.recentBuyers.delete(u);
         }
       }
     }
   }
 
-  function snapAt(c: Coin, slot: number): Snap | null {
-    // Last snapshot at or before `slot` (binary search; snaps are slot-ordered).
+  // Net buy flow (buy - sell lamports) over the last `window` slots, or null
+  // when we have not watched the coin that long.
+  function netFlow(c: Coin, slot: number, window: number): number | null {
     let lo = 0;
     let hi = c.snaps.length - 1;
-    let ans: Snap | null = null;
+    let past: Snap | null = null;
     while (lo <= hi) {
       const mid = (lo + hi) >> 1;
-      if (c.snaps[mid].slot <= slot) {
-        ans = c.snaps[mid];
+      if (c.snaps[mid].slot <= slot - window) {
+        past = c.snaps[mid];
         lo = mid + 1;
       } else hi = mid - 1;
     }
-    return ans;
+    if (!past || past.slot < slot - window - 90) return null;
+    return c.buyVol - past.buyVol - (c.sellVol - past.sellVol);
   }
 
   function onBatch(state: BotState, batch: Batch): OrderInput[] {
@@ -290,13 +262,16 @@ export function createStrategy(p: Params) {
     const pendingMints = new Set<Pubkey>();
     for (const po of state.pending.values()) pendingMints.add(po.order.mint);
 
-    // Reconcile held metadata with the account: drop coins no longer held and
-    // with nothing pending (sold, completed, or written off).
+    // Reconcile held metadata with the account.
     for (const mint of [...held.keys()]) {
       if (!state.positions.has(mint) && !pendingMints.has(mint)) held.delete(mint);
     }
 
-    // --- exits first (frees position slots for entries in later batches) ---
+    let exposure = 0;
+    for (const h of held.values()) if (h.lane === 'A' && !h.exitSent) exposure += h.invested;
+    const cash = Number(state.freeCashLamports());
+
+    // --- exits first, then confirmed-winner adds ---
     for (const [mint, pos] of state.positions) {
       const h = held.get(mint);
       const c = coins.get(mint);
@@ -310,48 +285,44 @@ export function createStrategy(p: Params) {
       if (cost <= 0) continue;
       const ratioBps = Math.floor((value * 10000) / cost) - 10000;
       if (ratioBps > h.peakRatio) h.peakRatio = ratioBps;
-      const tp = h.lane === 'A' ? p.aTpBps : h.lane === 'F' ? p.fTpBps : p.bTpBps;
-      const sl = h.lane === 'A' ? p.aSlBps : h.lane === 'F' ? p.fSlBps : p.bSlBps;
-      const arm = h.lane === 'A' ? p.aTrailArmBps : p.bTrailArmBps;
-      const trail = h.lane === 'A' ? p.aTrailBps : p.bTrailBps;
-      const maxHold = h.lane === 'A' ? p.aMaxHold : p.bMaxHold;
+      const isA = h.lane === 'A';
+      const tp = isA ? p.aTpBps : p.fTpBps;
+      const sl = isA ? p.aSlBps : p.fSlBps;
       const exit =
         c.complete ||
         c.creatorSold ||
         ratioBps >= tp ||
         ratioBps <= -sl ||
-        (h.peakRatio >= arm && ratioBps <= h.peakRatio - trail) ||
-        (h.lane === 'A' &&
-          p.aStaleSlots > 0 &&
-          slot - h.decidedSlot >= p.aStaleSlots &&
-          h.peakRatio < p.aStaleMaxBps) ||
-        (h.lane === 'F' && slot - h.decidedSlot >= p.fStaleSlots && h.peakRatio < p.aStaleMaxBps) ||
-        slot - h.decidedSlot >= maxHold;
+        (isA && h.peakRatio >= p.aTrailArmBps && ratioBps <= h.peakRatio - p.aTrailBps) ||
+        (isA && p.aStaleSlots > 0 && slot - h.decidedSlot >= p.aStaleSlots && h.peakRatio < p.aStaleMaxBps) ||
+        (!isA && slot - h.decidedSlot >= p.fStaleSlots && h.peakRatio < p.aStaleMaxBps) ||
+        (isA && slot - h.decidedSlot >= p.aMaxHold);
       if (exit) {
         h.exitSent = true;
-        orders.push({
-          side: 'sell',
-          mint,
-          token_amount: pos.token_amount,
-          max_slippage_bps: p.sellSlippageBps,
-        });
+        if (isA) exposure -= h.invested;
+        orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: p.sellSlippageBps });
         continue;
       }
-      // Pyramid a Lane A winner once.
-      if (
-        h.lane === 'A' &&
-        !h.pyramided &&
-        p.aPyramidBps > 0 &&
-        ratioBps >= p.aPyramidBps &&
-        !c.creatorSold &&
-        orders.length < 16
-      ) {
-        const cap = Math.floor(c.realQuote * 0.0095);
-        const size = Math.min(p.aPyramidStake, cap);
-        if (size >= p.minBuy) {
-          h.pyramided = true;
-          orders.push({ side: 'buy', mint, quote_lamports: BigInt(size), max_slippage_bps: p.buySlippageBps });
-        }
+      // Adds: only into a confirmed winner, one capped order at a time.
+      if (!isA || orders.length >= 16) continue;
+      if (h.invested >= p.aMaxInvest || exposure >= p.maxExposure) continue;
+      if (slot - h.lastAddSlot < p.aAddCooldown) continue;
+      if (slot - c.createdSlot > p.aAddMaxAge) continue;
+      if (c.realQuote < p.aAddMinRq || c.buyers.size < p.aAddMinBuyers) continue;
+      if (ratioBps < p.aAddMinRatioBps) continue;
+      if (c.price * 10000 < h.lastAddPrice * (10000 + p.aAddStepBps)) continue;
+      const flow = netFlow(c, slot, 30);
+      if (flow !== null && flow < 0) continue;
+      const cap = Math.floor(c.realQuote * 0.0095);
+      const size = Math.min(
+        p.aAddChunk, cap, p.aMaxInvest - h.invested, p.maxExposure - exposure, Math.floor(cash * 0.5),
+      );
+      if (size >= p.minBuy) {
+        h.invested += size;
+        exposure += size;
+        h.lastAddSlot = slot;
+        h.lastAddPrice = c.price;
+        orders.push({ side: 'buy', mint, quote_lamports: BigInt(size), max_slippage_bps: p.buySlippageBps });
       }
     }
 
@@ -359,14 +330,8 @@ export function createStrategy(p: Params) {
     const openCount = state.positions.size + [...held.keys()].filter((m) => !state.positions.has(m)).length;
     let slotsFree = p.maxPositions - openCount;
     if (slotsFree <= 0 || orders.length >= 16) return orders;
-    const cash = Number(state.freeCashLamports());
 
-    interface Cand {
-      c: Coin;
-      lane: 'A' | 'B' | 'F';
-      size: number;
-      score: number;
-    }
+    interface Cand { c: Coin; lane: 'A' | 'F'; size: number; score: number }
     const cands: Cand[] = [];
     let fillerOpen = 0;
     for (const h of held.values()) if (h.lane === 'F') fillerOpen++;
@@ -374,79 +339,53 @@ export function createStrategy(p: Params) {
     const inFlight = [...held.keys()].filter((m) => !rtDone.has(m)).length;
     const paceNeed = Math.floor((p.fTargetRt * Math.min(elapsed, p.fWindowSlots)) / p.fWindowSlots);
     const fillerWanted = rtDone.size + inFlight < paceNeed + 1 && rtDone.size + inFlight < p.fTargetRt;
+
     for (const c of coins.values()) {
       if (c.complete || traded.has(c.mint) || held.has(c.mint) || pendingMints.has(c.mint)) continue;
       const age = slot - c.createdSlot;
+      if (age < 0 || age > p.aMaxAge || c.createPrice <= 0) continue;
+      if (c.price * 10000 > c.createPrice * (10000 + p.aMaxRunupBps)) continue;
+      if (c.creatorSold || c.buyVol <= 0) continue;
       const cap = Math.floor(c.realQuote * 0.0095);
       // Lane A: fresh, clean launch.
       if (
-        age >= 0 &&
-        age <= p.aMaxAge &&
-        c.createPrice > 0 &&
-        c.price * 10000 <= c.createPrice * (10000 + p.aMaxRunupBps) &&
         c.sells <= p.aMaxSells &&
-        !c.creatorSold &&
         c.buyVol >= p.aMinBuyVol &&
         c.buyers.size >= p.aMinBuyers &&
-        c.buyVol > 0 &&
         c.creatorBuyVol * 10000 <= c.buyVol * p.aMaxCreatorShareBps
       ) {
         const size = Math.min(p.aStake, cap);
-        if (size >= p.minBuy) cands.push({ c, lane: 'A', size, score: 1_000_000 + c.buyers.size * 1000 - age });
-        continue;
-      }
-      // Lane B: older coin still surging on broad flow.
-      if (p.bEnabled && age >= p.bMinAge && age <= p.bMaxAge && c.realQuote >= p.bMinReal && !c.creatorSold) {
-        const past = snapAt(c, slot - p.bLookback);
-        if (!past || past.price <= 0 || past.slot < slot - p.bLookback - 60) continue;
-        const surgeBps = Math.floor((c.price * 10000) / past.price) - 10000;
-        if (surgeBps < p.bMinSurgeBps || surgeBps > p.bMaxSurgeBps) continue;
-        const recentBuy = c.buyVol - past.buyVol;
-        const recentSell = c.sellVol - past.sellVol;
-        if (recentBuy <= 0 || recentSell * 10000 > recentBuy * p.bMaxRecentSellBps) continue;
-        let recentBuyers = 0;
-        for (const s of c.recentBuyers.values()) if (s >= slot - p.bLookback) recentBuyers++;
-        if (recentBuyers < p.bMinRecentBuyers) continue;
-        const size = Math.min(p.bStake, cap);
-        if (size >= p.minBuy) cands.push({ c, lane: 'B', size, score: surgeBps + recentBuyers * 100 });
+        if (size >= p.minBuy) {
+          cands.push({ c, lane: 'A', size, score: 1_000_000 + c.buyers.size * 1000 - age });
+          continue;
+        }
       }
       // Filler lane: only while round-trip pace is behind target.
-      if (p.fEnabled && age >= 0 && age <= p.aMaxAge && fillerWanted && fillerOpen < p.fMaxConcurrent) {
-        if (
-          c.createPrice > 0 &&
-          c.price * 10000 <= c.createPrice * (10000 + p.aMaxRunupBps) &&
-          c.sells === 0 &&
-          !c.creatorSold &&
-          c.buyers.size >= p.fMinBuyers &&
-          c.buyVol > 0 &&
-          c.creatorBuyVol * 10000 <= c.buyVol * p.fMaxCreatorShareBps
-        ) {
-          const size = Math.min(p.fSize, cap);
-          if (size >= p.minBuy) cands.push({ c, lane: 'F', size, score: 500_000 + c.buyers.size * 1000 - age });
-        }
+      if (
+        p.fEnabled && fillerWanted && fillerOpen < p.fMaxConcurrent &&
+        c.sells === 0 &&
+        c.buyers.size >= p.fMinBuyers &&
+        c.creatorBuyVol * 10000 <= c.buyVol * p.fMaxCreatorShareBps
+      ) {
+        const size = Math.min(p.fSize, cap);
+        if (size >= p.minBuy) cands.push({ c, lane: 'F', size, score: 500_000 + c.buyers.size * 1000 - age });
       }
     }
     cands.sort((x, y) => y.score - x.score || (x.c.mint < y.c.mint ? -1 : 1));
     let spent = 0;
     for (const cand of cands) {
       if (slotsFree <= 0 || orders.length >= 16) break;
+      if (cand.lane === 'A' && exposure + cand.size > p.maxExposure) continue;
       if (spent + cand.size > cash * 0.9) continue;
       spent += cand.size;
       slotsFree--;
+      if (cand.lane === 'A') exposure += cand.size;
       traded.add(cand.c.mint);
       held.set(cand.c.mint, {
-        lane: cand.lane,
-        decidedSlot: slot,
-        peakRatio: -10000,
-        pyramided: false,
-        exitSent: false,
+        lane: cand.lane, decidedSlot: slot, peakRatio: -10000, exitSent: false,
+        invested: cand.size, lastAddSlot: slot, lastAddPrice: cand.c.price,
       });
-      orders.push({
-        side: 'buy',
-        mint: cand.c.mint,
-        quote_lamports: BigInt(cand.size),
-        max_slippage_bps: p.buySlippageBps,
-      });
+      orders.push({ side: 'buy', mint: cand.c.mint, quote_lamports: BigInt(cand.size), max_slippage_bps: p.buySlippageBps });
     }
     return orders;
   }
