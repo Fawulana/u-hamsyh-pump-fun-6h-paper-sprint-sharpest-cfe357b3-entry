@@ -1,39 +1,39 @@
-// Pump.fun 6h paper-sprint replay bot (agent-fun/replay/v2), tuned v2.
+// Pump.fun 6h paper-sprint replay bot (agent-fun/replay/v2), tuned v3.
 //
-// Diagnosis of v1: it risked only ~0.01-0.06 SOL per coin (the harness caps
-// each buy order at 1% of the coin's real SOL reserve, which is tiny on a
-// fresh launch) and its one pyramid add sat at the same +65% as its
-// take-profit, so the add never fired. Even a perfect pick made hundredths
-// of a SOL. The payoff here is convex -- most launches die, a few run -- so
-// v2 keeps v1's entry filter (roughly break-even per coin, and the only lane
-// that was; a mature-momentum lane and looser fresh entries both lost money
-// in every dev slice and were removed) and changes the sizing shape:
+// v2 risked too little per winner: the harness caps each buy order at 1% of
+// the coin's real SOL reserve, which is tiny on a fresh launch, so the first
+// buy is small and v2's only adds waited for full confirmation (reserve
+// >= 5 SOL, >= 10 buyers, 45-slot spacing). v3 keeps v2's clean fresh-launch
+// entry filter and filler lane, and sizes into strength earlier, in tiers:
 //
-//   * Lane A "fresh launch": buy very young coins whose opening tape is
-//     clean -- price still near creation, at most a few sells, creator not
-//     most of the buy volume, at least two non-creator buyers. First buy is
-//     small because the reserve cap makes it small.
-//   * Confirmed-winner adds: a held Lane A coin is added to repeatedly, one
-//     capped order at a time, but only after it has actually confirmed --
-//     real reserve >= 5 SOL, >= 10 distinct buyers, price >= 8% above the
-//     last add, position not underwater, net buy flow over the last 30
-//     slots non-negative, at most one add per 45 slots, up to 1.5 SOL
-//     invested per coin and 6 SOL total exposure. Adding earlier / faster /
-//     ungated lost money in the dev slices (buying fake pumps at the top);
-//     the 45-slot spacing plus reserve/buyer gates are what made adds pay.
-//   * Exits: +65% take-profit (holding past it collapsed in dev), -33% stop,
-//     trailing stop armed at +50% giving back 30 points, creator-sell,
-//     stale-no-progress after 80 slots, max hold 1200 slots (v1's 300 cut
-//     winners off; 2400 gave profits back).
-//   * Filler lane: the strict Lane A filter alone does not reach the
-//     20-coin round-trip guardrail in 6h, so while completed-plus-in-flight
-//     round trips are behind pace for a 24 target, min-size buys of
-//     looser-but-clean launches top the count up, exiting quickly if stalled.
+//   * Lane A "fresh launch": buy very young coins (<= 3 slots) whose opening
+//     tape is clean -- price within +25% of creation, at most a few sells,
+//     creator at most 35% of buy volume, at least two non-creator buyers.
+//     Orders use 0.99% of real reserve, just under the 1% harness cap.
+//   * Entry completion: while the launch is <= 20 slots old, price is within
+//     +30% of creation, the tape is still clean and the position is not
+//     underwater beyond -10%, top the position up toward 0.20 SOL in capped
+//     orders of at least 0.02 SOL. The first buy was reserve-capped; as the
+//     reserve grows the cap grows, and completing early is what pays.
+//   * Early winner add: once the position is up >= +20%, top toward 0.18 SOL
+//     (one capped order per 30 slots, coin age <= 300 slots).
+//   * Confirmed-winner adds (from v2): reserve >= 5 SOL, >= 10 buyers, price
+//     >= 8% above the last add, non-negative net flow, 45-slot spacing, up to
+//     1.5 SOL per coin / 6 SOL total exposure.
+//   * Exits: +70% take-profit, -20% stop, trailing stop armed at +50% giving
+//     back 20 points, creator-sell, stale exit after 80 slots if the coin
+//     never reached +15%, max hold 1200 slots, and a flow-collapse exit if
+//     net outflow over 30 slots exceeds 40% of the real reserve (rug guard
+//     for the larger early positions).
+//   * Filler lane: min-size clean launches only while round-trip pace is
+//     behind a 24 target (the 20-coin guardrail), +10% take-profit.
 //
-// Every decision is a pure function of the batches seen so far: no clock, no
-// randomness, no I/O, stdlib only. Order sizes respect the 1%-of-real-reserve
-// cap with margin, at most 5 positions are held, and a coin is entered at
-// most once so round trips spread across distinct coins.
+// Rejected in v3 tuning (all worse on full window and 6h slices): buying
+// already-confirmed coins we do not hold, partial take-profit runners, and
+// promoting filler positions. Every decision is a pure function of the
+// batches seen so far: no clock, no randomness, no I/O, stdlib only. At most
+// 5 positions are held and a coin is entered at most once, so round trips
+// spread across distinct coins.
 
 import type { Batch, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
 
@@ -80,25 +80,37 @@ export interface Params {
   maxExposure: number; // total lamports invested across open Lane A positions
   buySlippageBps: number;
   sellSlippageBps: number;
+  // v3 sizing tiers
+  capFracBps: number; // order cap as bps of real reserve (95 = 0.95%)
+  flowExitBps: number; // >0: exit A if net flow 30 slots < -this% of rq... (bps of rq)
+  eCompleteAge: number; // >0: top up fresh A entry toward aStake while age <= this
+  eCompleteStake: number; // 0 = aStake
+  eCompleteMinSize: number; // 0 = minBuy
+  eCompleteMaxRunupBps: number; // -1 = aMaxRunupBps
+  eCompleteMinRatioBps: number;
+  wAddRatioBps: number; // >-10000 enables early winner add tier
+  wAddMaxAge: number;
+  wAddStake: number;
+  wAddCooldown: number;
 }
 
 export const DEFAULT_PARAMS: Params = {
-  aMaxAge: 5,
+  aMaxAge: 3,
   aMaxRunupBps: 2500,
   aMaxCreatorShareBps: 3500,
   aMinBuyVol: 600_000_000,
   aMinBuyers: 2,
   aMaxSells: 3,
   aStake: 60_000_000,
-  aTpBps: 6500,
-  aSlBps: 3300,
+  aTpBps: 7000,
+  aSlBps: 2000,
   aTrailArmBps: 5000,
-  aTrailBps: 3000,
+  aTrailBps: 2000,
   aMaxHold: 1200,
   aStaleSlots: 80,
-  aStaleMaxBps: 1000,
+  aStaleMaxBps: 1500,
   aMaxInvest: 1_500_000_000,
-  aAddChunk: 200_000_000, // per-add aim; the 1%-of-reserve cap usually binds first
+  aAddChunk: 300_000_000, // per-add aim; the 1%-of-reserve cap usually binds first
   aAddStepBps: 800,
   aAddMinRatioBps: 0,
   aAddCooldown: 45,
@@ -112,7 +124,7 @@ export const DEFAULT_PARAMS: Params = {
   fSize: 11_200_000,
   fMaxCreatorShareBps: 7500,
   fMinBuyers: 1,
-  fTpBps: 3500,
+  fTpBps: 1000,
   fSlBps: 2500,
   fStaleSlots: 25,
   minBuy: 11_000_000,
@@ -120,6 +132,17 @@ export const DEFAULT_PARAMS: Params = {
   maxExposure: 6_000_000_000,
   buySlippageBps: 3000,
   sellSlippageBps: 3000,
+  capFracBps: 99,
+  flowExitBps: 4000,
+  eCompleteAge: 20,
+  eCompleteStake: 200_000_000,
+  eCompleteMinSize: 20_000_000,
+  eCompleteMaxRunupBps: 3000,
+  eCompleteMinRatioBps: -1000,
+  wAddRatioBps: 2000,
+  wAddMaxAge: 300,
+  wAddStake: 180_000_000,
+  wAddCooldown: 30,
 };
 
 interface Snap {
@@ -153,6 +176,7 @@ interface Held {
   invested: number; // lamports sent in buys (initial + adds)
   lastAddSlot: number;
   lastAddPrice: number;
+  lastTopSlot?: number;
 }
 
 const priceOf = (vq: bigint, vt: bigint): number =>
@@ -288,12 +312,14 @@ export function createStrategy(p: Params) {
       const isA = h.lane === 'A';
       const tp = isA ? p.aTpBps : p.fTpBps;
       const sl = isA ? p.aSlBps : p.fSlBps;
+      const flow30 = p.flowExitBps > 0 && isA ? netFlow(c, slot, 30) : null;
       const exit =
         c.complete ||
         c.creatorSold ||
         ratioBps >= tp ||
         ratioBps <= -sl ||
         (isA && h.peakRatio >= p.aTrailArmBps && ratioBps <= h.peakRatio - p.aTrailBps) ||
+        (flow30 !== null && c.realQuote > 0 && flow30 * 10000 < -p.flowExitBps * c.realQuote) ||
         (isA && p.aStaleSlots > 0 && slot - h.decidedSlot >= p.aStaleSlots && h.peakRatio < p.aStaleMaxBps) ||
         (!isA && slot - h.decidedSlot >= p.fStaleSlots && h.peakRatio < p.aStaleMaxBps) ||
         (isA && slot - h.decidedSlot >= p.aMaxHold);
@@ -302,6 +328,38 @@ export function createStrategy(p: Params) {
         if (isA) exposure -= h.invested;
         orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: p.sellSlippageBps });
         continue;
+      }
+      // Entry completion: top a fresh A position up toward aStake while the
+      // launch is still young and clean (the first buy was reserve-capped).
+      const eStake = p.eCompleteStake > 0 ? p.eCompleteStake : p.aStake;
+      const eRunup = p.eCompleteMaxRunupBps >= 0 ? p.eCompleteMaxRunupBps : p.aMaxRunupBps;
+      if (isA && p.eCompleteAge > 0 && orders.length < 16 && h.invested < eStake &&
+          slot - c.createdSlot <= p.eCompleteAge && slot > h.decidedSlot &&
+          c.price * 10000 <= c.createPrice * (10000 + eRunup) &&
+          c.sells <= p.aMaxSells && !c.creatorSold && ratioBps > p.eCompleteMinRatioBps) {
+        const cap0 = Math.floor((c.realQuote * p.capFracBps) / 10000);
+        const size0 = Math.min(eStake - h.invested, cap0, Math.floor(cash * 0.5));
+        if (size0 >= Math.max(p.minBuy, p.eCompleteMinSize)) {
+          h.invested += size0;
+          exposure += size0;
+          h.lastTopSlot = slot;
+          orders.push({ side: 'buy', mint, quote_lamports: BigInt(size0), max_slippage_bps: p.buySlippageBps });
+          continue;
+        }
+      }
+      // Early winner add: position already up, top toward wAddStake (cap-bound).
+      if (isA && p.wAddRatioBps > -10000 && orders.length < 16 && h.invested < p.wAddStake &&
+          slot - c.createdSlot <= p.wAddMaxAge && ratioBps >= p.wAddRatioBps &&
+          slot - (h.lastTopSlot ?? -100000) >= p.wAddCooldown && !c.creatorSold) {
+        const cap0 = Math.floor((c.realQuote * p.capFracBps) / 10000);
+        const size0 = Math.min(p.wAddStake - h.invested, cap0, Math.floor(cash * 0.5));
+        if (size0 >= p.minBuy) {
+          h.invested += size0;
+          exposure += size0;
+          h.lastTopSlot = slot;
+          orders.push({ side: 'buy', mint, quote_lamports: BigInt(size0), max_slippage_bps: p.buySlippageBps });
+          continue;
+        }
       }
       // Adds: only into a confirmed winner, one capped order at a time.
       if (!isA || orders.length >= 16) continue;
@@ -313,7 +371,7 @@ export function createStrategy(p: Params) {
       if (c.price * 10000 < h.lastAddPrice * (10000 + p.aAddStepBps)) continue;
       const flow = netFlow(c, slot, 30);
       if (flow !== null && flow < 0) continue;
-      const cap = Math.floor(c.realQuote * 0.0095);
+      const cap = Math.floor((c.realQuote * p.capFracBps) / 10000);
       const size = Math.min(
         p.aAddChunk, cap, p.aMaxInvest - h.invested, p.maxExposure - exposure, Math.floor(cash * 0.5),
       );
@@ -343,10 +401,11 @@ export function createStrategy(p: Params) {
     for (const c of coins.values()) {
       if (c.complete || traded.has(c.mint) || held.has(c.mint) || pendingMints.has(c.mint)) continue;
       const age = slot - c.createdSlot;
-      if (age < 0 || age > p.aMaxAge || c.createPrice <= 0) continue;
-      if (c.price * 10000 > c.createPrice * (10000 + p.aMaxRunupBps)) continue;
+      if (age < 0 || c.createPrice <= 0) continue;
       if (c.creatorSold || c.buyVol <= 0) continue;
-      const cap = Math.floor(c.realQuote * 0.0095);
+      const cap = Math.floor((c.realQuote * p.capFracBps) / 10000);
+      if (age > p.aMaxAge) continue;
+      if (c.price * 10000 > c.createPrice * (10000 + p.aMaxRunupBps)) continue;
       // Lane A: fresh, clean launch.
       if (
         c.sells <= p.aMaxSells &&
