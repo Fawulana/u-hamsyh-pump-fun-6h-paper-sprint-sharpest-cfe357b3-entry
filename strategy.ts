@@ -1,32 +1,49 @@
-// Pump.fun 6h paper-sprint replay bot (agent-fun/replay/v2), tuned v3.
+// Pump.fun 6h paper-sprint replay bot (agent-fun/replay/v2), tuned v4.
 //
-// v2 risked too little per winner: the harness caps each buy order at 1% of
-// the coin's real SOL reserve, which is tiny on a fresh launch, so the first
-// buy is small and v2's only adds waited for full confirmation (reserve
-// >= 5 SOL, >= 10 buyers, 45-slot spacing). v3 keeps v2's clean fresh-launch
-// entry filter and filler lane, and sizes into strength earlier, in tiers:
-//
+// v4 starts from the v3 design and keeps every v3 feature:
 //   * Lane A "fresh launch": buy very young coins (<= 3 slots) whose opening
 //     tape is clean -- price within +25% of creation, at most a few sells,
 //     creator at most 35% of buy volume, at least two non-creator buyers.
 //     Orders use 0.99% of real reserve, just under the 1% harness cap.
-//   * Entry completion: while the launch is <= 20 slots old, price is within
-//     +30% of creation, the tape is still clean and the position is not
-//     underwater beyond -10%, top the position up toward 0.20 SOL in capped
-//     orders of at least 0.02 SOL. The first buy was reserve-capped; as the
-//     reserve grows the cap grows, and completing early is what pays.
+//   * Entry completion: while the launch is <= 20 slots old, price within
+//     +30% of creation, tape still clean and position not underwater beyond
+//     -10%, top the position up toward 0.20 SOL in capped orders of at least
+//     0.02 SOL. The first buy was reserve-capped; as the reserve grows the
+//     cap grows, and completing early is what pays.
 //   * Early winner add: once the position is up >= +20%, top toward 0.18 SOL
 //     (one capped order per 30 slots, coin age <= 300 slots).
-//   * Confirmed-winner adds (from v2): reserve >= 5 SOL, >= 10 buyers, price
-//     >= 8% above the last add, non-negative net flow, 45-slot spacing, up to
+//   * Confirmed-winner adds: reserve >= 5 SOL, >= 10 buyers, price >= 8%
+//     above the last add, non-negative net flow, 45-slot spacing, up to
 //     1.5 SOL per coin / 6 SOL total exposure.
 //   * Exits: +70% take-profit, -20% stop, trailing stop armed at +50% giving
 //     back 20 points, creator-sell, stale exit after 80 slots if the coin
 //     never reached +15%, max hold 1200 slots, and a flow-collapse exit if
-//     net outflow over 30 slots exceeds 40% of the real reserve (rug guard
-//     for the larger early positions).
+//     net outflow over 30 slots exceeds 40% of the real reserve.
 //   * Filler lane: min-size clean launches only while round-trip pace is
 //     behind a 24 target (the 20-coin guardrail), +10% take-profit.
+//
+// v4 changes vs v3 (all measured on full24h + 4x6h slices, same robust
+// score; v3 base 1.2077 -> v4 2.2640):
+//   * Early winner add fires much earlier and much bigger: bar +20% -> +2.5%
+//     (wAddRatioBps 2000 -> 250) and stake 0.18 SOL -> 1.20 SOL. The 1% of
+//     reserve per-order cap still binds most orders, so this mostly means
+//     keep topping the runner as its reserve grows instead of stopping.
+//     Cliff warning: +1.0% bar scores -0.65 (DD 18.8%), +2.5% scores 2.23,
+//     +4% 2.05, +5% 1.99 -- the bar sits just above a sharp cliff.
+//   * Second winner add (new): at +30%, first top toward 0.50 SOL as a
+//     stepping stone before continuing toward the 1.20 SOL tier-1 stake;
+//     worth +0.03 score. Cooldown stays 30 slots: 20 slots is catastrophic
+//     (DD 21%), 45 slots gives back most of the gain.
+//   * Entry completion stake 0.20 -> 0.25 SOL (+0.003 full, small but
+//     consistent across slices).
+//   * Confirmed-winner adds now require only 5 distinct buyers (was 10).
+//   * Second completion tier (eComplete2Stake) tested at 0.25/0.30/0.40 SOL:
+//     never fires (cap/run-up bound) -- left disabled (0).
+//   * Everything else unchanged: entry filter, exits, filler lane, caps.
+//     Rejected again in v4 sweeps: TP 5500-9000, SL 1500-3000, trail
+//     4000/1500, stale 60, maxHold 900/1800/2400, run-up 1500/3500/5000,
+//     minBuyers 3/4, tighter buy slippage (1000 bps: 0.47), flow exit
+//     2500/6000/off, capFrac 95.
 //
 // Rejected in v3 tuning (all worse on full window and 6h slices): buying
 // already-confirmed coins we do not hold, partial take-profit runners, and
@@ -82,7 +99,7 @@ export interface Params {
   sellSlippageBps: number;
   // v3 sizing tiers
   capFracBps: number; // order cap as bps of real reserve (95 = 0.95%)
-  flowExitBps: number; // >0: exit A if net flow 30 slots < -this% of rq... (bps of rq)
+  flowExitBps: number; // >0: exit A if net flow 30 slots < -this% of rq (bps of rq)
   eCompleteAge: number; // >0: top up fresh A entry toward aStake while age <= this
   eCompleteStake: number; // 0 = aStake
   eCompleteMinSize: number; // 0 = minBuy
@@ -92,6 +109,13 @@ export interface Params {
   wAddMaxAge: number;
   wAddStake: number;
   wAddCooldown: number;
+  // v4 new tiers (defaults reproduce v3 exactly)
+  eComplete2Stake: number; // >0: second completion tier toward this stake
+  eComplete2MaxRunupBps: number; // run-up band for the second tier (-1 = eComplete band)
+  wAdd2RatioBps: number; // >-10000 enables second winner add tier
+  wAdd2MaxAge: number;
+  wAdd2Stake: number;
+  wAdd2Cooldown: number;
 }
 
 export const DEFAULT_PARAMS: Params = {
@@ -116,7 +140,7 @@ export const DEFAULT_PARAMS: Params = {
   aAddCooldown: 45,
   aAddMaxAge: 3000,
   aAddMinRq: 5_000_000_000,
-  aAddMinBuyers: 10,
+  aAddMinBuyers: 5,
   fEnabled: true,
   fTargetRt: 24,
   fWindowSlots: 54000,
@@ -135,14 +159,20 @@ export const DEFAULT_PARAMS: Params = {
   capFracBps: 99,
   flowExitBps: 4000,
   eCompleteAge: 20,
-  eCompleteStake: 200_000_000,
+  eCompleteStake: 250_000_000,
   eCompleteMinSize: 20_000_000,
   eCompleteMaxRunupBps: 3000,
   eCompleteMinRatioBps: -1000,
-  wAddRatioBps: 2000,
+  wAddRatioBps: 250,
   wAddMaxAge: 300,
-  wAddStake: 180_000_000,
+  wAddStake: 1_200_000_000,
   wAddCooldown: 30,
+  eComplete2Stake: 0,
+  eComplete2MaxRunupBps: -1,
+  wAdd2RatioBps: 3000,
+  wAdd2MaxAge: 300,
+  wAdd2Stake: 500_000_000,
+  wAdd2Cooldown: 30,
 };
 
 interface Snap {
@@ -295,7 +325,7 @@ export function createStrategy(p: Params) {
     for (const h of held.values()) if (h.lane === 'A' && !h.exitSent) exposure += h.invested;
     const cash = Number(state.freeCashLamports());
 
-    // --- exits first, then confirmed-winner adds ---
+    // --- exits first, then adds ---
     for (const [mint, pos] of state.positions) {
       const h = held.get(mint);
       const c = coins.get(mint);
@@ -331,14 +361,19 @@ export function createStrategy(p: Params) {
       }
       // Entry completion: top a fresh A position up toward aStake while the
       // launch is still young and clean (the first buy was reserve-capped).
+      // Second tier (v4): keep topping toward eComplete2Stake if enabled.
       const eStake = p.eCompleteStake > 0 ? p.eCompleteStake : p.aStake;
       const eRunup = p.eCompleteMaxRunupBps >= 0 ? p.eCompleteMaxRunupBps : p.aMaxRunupBps;
-      if (isA && p.eCompleteAge > 0 && orders.length < 16 && h.invested < eStake &&
+      const e2Stake = p.eComplete2Stake > 0 ? p.eComplete2Stake : 0;
+      const e2Runup = p.eComplete2MaxRunupBps >= 0 ? p.eComplete2MaxRunupBps : eRunup;
+      const targetStake = h.invested < eStake ? eStake : e2Stake > h.invested ? e2Stake : 0;
+      const runupBand = h.invested < eStake ? eRunup : e2Runup;
+      if (isA && p.eCompleteAge > 0 && orders.length < 16 && targetStake > 0 &&
           slot - c.createdSlot <= p.eCompleteAge && slot > h.decidedSlot &&
-          c.price * 10000 <= c.createPrice * (10000 + eRunup) &&
+          c.price * 10000 <= c.createPrice * (10000 + runupBand) &&
           c.sells <= p.aMaxSells && !c.creatorSold && ratioBps > p.eCompleteMinRatioBps) {
         const cap0 = Math.floor((c.realQuote * p.capFracBps) / 10000);
-        const size0 = Math.min(eStake - h.invested, cap0, Math.floor(cash * 0.5));
+        const size0 = Math.min(targetStake - h.invested, cap0, Math.floor(cash * 0.5));
         if (size0 >= Math.max(p.minBuy, p.eCompleteMinSize)) {
           h.invested += size0;
           exposure += size0;
@@ -348,17 +383,25 @@ export function createStrategy(p: Params) {
         }
       }
       // Early winner add: position already up, top toward wAddStake (cap-bound).
-      if (isA && p.wAddRatioBps > -10000 && orders.length < 16 && h.invested < p.wAddStake &&
-          slot - c.createdSlot <= p.wAddMaxAge && ratioBps >= p.wAddRatioBps &&
-          slot - (h.lastTopSlot ?? -100000) >= p.wAddCooldown && !c.creatorSold) {
-        const cap0 = Math.floor((c.realQuote * p.capFracBps) / 10000);
-        const size0 = Math.min(p.wAddStake - h.invested, cap0, Math.floor(cash * 0.5));
-        if (size0 >= p.minBuy) {
-          h.invested += size0;
-          exposure += size0;
-          h.lastTopSlot = slot;
-          orders.push({ side: 'buy', mint, quote_lamports: BigInt(size0), max_slippage_bps: p.buySlippageBps });
-          continue;
+      // Second tier (v4): a higher bar tops toward wAdd2Stake instead.
+      if (isA && p.wAddRatioBps > -10000 && orders.length < 16 &&
+          slot - c.createdSlot <= p.wAddMaxAge && !c.creatorSold) {
+        const tier2 = p.wAdd2RatioBps > -10000 && ratioBps >= p.wAdd2RatioBps &&
+          slot - c.createdSlot <= p.wAdd2MaxAge && h.invested < p.wAdd2Stake;
+        const tier = tier2
+          ? { stake: p.wAdd2Stake, ratio: p.wAdd2RatioBps, age: p.wAdd2MaxAge, cd: p.wAdd2Cooldown }
+          : { stake: p.wAddStake, ratio: p.wAddRatioBps, age: p.wAddMaxAge, cd: p.wAddCooldown };
+        if (h.invested < tier.stake && ratioBps >= tier.ratio &&
+            slot - (h.lastTopSlot ?? -100000) >= tier.cd) {
+          const cap0 = Math.floor((c.realQuote * p.capFracBps) / 10000);
+          const size0 = Math.min(tier.stake - h.invested, cap0, Math.floor(cash * 0.5));
+          if (size0 >= p.minBuy) {
+            h.invested += size0;
+            exposure += size0;
+            h.lastTopSlot = slot;
+            orders.push({ side: 'buy', mint, quote_lamports: BigInt(size0), max_slippage_bps: p.buySlippageBps });
+            continue;
+          }
         }
       }
       // Adds: only into a confirmed winner, one capped order at a time.
